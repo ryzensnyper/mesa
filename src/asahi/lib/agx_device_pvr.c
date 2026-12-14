@@ -361,7 +361,7 @@ agx_pvr_open_device(struct agx_device *dev)
    }
    dev->vm_id = vm_args.handle;
 
-   int64_t req_scenes = debug_get_num_option("AGX_G10P_SCENES", 1);
+   int64_t req_scenes = debug_get_num_option("AGX_G10P_SCENES", 2);
    pvr->num_scenes = (req_scenes >= 2) ? PVR_G10P_MAX_SCENES : 1u;
 
    if (drmSyncobjCreate(dev->fd, DRM_SYNCOBJ_CREATE_SIGNALED,
@@ -445,11 +445,17 @@ agx_pvr_ensure_render_state(struct agx_device *dev)
    for (unsigned s = 0; s < pvr->num_scenes; s++) {
       struct agx_pvr_scene *scene = &pvr->scenes[s];
 
-      if (pvr_create_and_map_bo(dev->fd, dev->vm_id, scene->fl_va,
-                                PVR_G10P_FL_BO_SIZE, DRM_PVR_BO_PM_FW_PROTECT,
-                                &scene->fl_bo_handle, NULL) != 0) {
-         fprintf(stderr, "agx_pvr: failed to allocate free-list BO: %m\n");
-         goto err_cleanup;
+      /* Both scenes share scenes[0]'s per-VM free list (matching the kernel's
+       * shared per-VM free-list ID under g10p_scenes), avoiding a second
+       * 12 MiB PM page pool allocation.
+       */
+      if (s == 0) {
+         if (pvr_create_and_map_bo(dev->fd, dev->vm_id, scene->fl_va,
+                                   PVR_G10P_FL_BO_SIZE, DRM_PVR_BO_PM_FW_PROTECT,
+                                   &scene->fl_bo_handle, NULL) != 0) {
+            fprintf(stderr, "agx_pvr: failed to allocate free-list BO: %m\n");
+            goto err_cleanup;
+         }
       }
 
       if (pvr_create_and_map_bo(dev->fd, dev->vm_id, scene->mlist_va,
@@ -477,19 +483,21 @@ agx_pvr_ensure_render_state(struct agx_device *dev)
       sc[2] = 0x7fff;
       sc[3] = 0;
 
-      struct drm_pvr_ioctl_create_free_list_args fl_args = {
-         .free_list_gpu_addr = scene->fl_va,
-         .initial_num_pages = PVR_G10P_FL_PAGES,
-         .max_num_pages = PVR_G10P_FL_PAGES,
-         .grow_num_pages = 0,
-         .grow_threshold = 0,
-         .vm_context_handle = dev->vm_id,
-      };
-      if (drmIoctl(dev->fd, DRM_IOCTL_PVR_CREATE_FREE_LIST, &fl_args) != 0) {
-         fprintf(stderr, "agx_pvr: CREATE_FREE_LIST failed: %m\n");
-         goto err_cleanup;
+      if (s == 0) {
+         struct drm_pvr_ioctl_create_free_list_args fl_args = {
+            .free_list_gpu_addr = scene->fl_va,
+            .initial_num_pages = PVR_G10P_FL_PAGES,
+            .max_num_pages = PVR_G10P_FL_PAGES,
+            .grow_num_pages = 0,
+            .grow_threshold = 0,
+            .vm_context_handle = dev->vm_id,
+         };
+         if (drmIoctl(dev->fd, DRM_IOCTL_PVR_CREATE_FREE_LIST, &fl_args) != 0) {
+            fprintf(stderr, "agx_pvr: CREATE_FREE_LIST failed: %m\n");
+            goto err_cleanup;
+         }
+         scene->free_list_handle = fl_args.handle;
       }
-      scene->free_list_handle = fl_args.handle;
    }
 
    simple_mtx_unlock(&pvr->lock);
@@ -907,7 +915,8 @@ agx_pvr_get_hwrt(struct agx_device *dev, uint16_t width, uint16_t height,
             .region_header_dev_addr = base + WORK_OFF_RGN,
          },
       },
-      .free_list_handles = {sc->free_list_handle, sc->free_list_handle},
+      .free_list_handles = {pvr->scenes[0].free_list_handle,
+                            pvr->scenes[0].free_list_handle},
       .width = width,
       .height = height,
       .samples = samples,
