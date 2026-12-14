@@ -3272,7 +3272,7 @@ agx_build_pipeline(struct agx_batch *batch, struct agx_compiled_shader *cs,
       if (stage == MESA_SHADER_FRAGMENT)
          agx_usc_shader_g11_frag(
             &b, code, gprs, agx_g11_tib_size_B(&batch->tilebuffer_layout),
-            batch->tilebuffer_layout.tile_size);
+            batch->tilebuffer_layout.tile_size, agx_is_g10p(dev));
       else
          agx_usc_shader_g11(&b, code, gprs,
                             cs->b.info.spill_stride
@@ -3550,7 +3550,7 @@ agx_build_bg_eot(struct agx_batch *batch, bool store, bool partial_render)
       agx_usc_shader_g11_frag(
          &b, agx_usc_addr(dev, shader->ptr + shader->info.main_offset),
          shader->info.nr_gprs, agx_g11_tib_size_B(&batch->tilebuffer_layout),
-         batch->tilebuffer_layout.tile_size);
+         batch->tilebuffer_layout.tile_size, agx_is_g10p(dev));
    } else {
       agx_usc_push_packed(&b, SHARED, &batch->tilebuffer_layout.usc);
 
@@ -5573,11 +5573,25 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
       if (max_instances < 0)
          max_instances = debug_get_num_option("AGX_G10P_SPLIT_INST", 16);
 
+      unsigned nr = ctx->framebuffer.nr_cbufs;
       unsigned reads =
          (ctx->stage[MESA_SHADER_FRAGMENT].shader->info.uses_fbfetch
              ? ~0u
              : ctx->blend->reads) &
-         BITFIELD_MASK(ctx->framebuffer.nr_cbufs);
+         BITFIELD_MASK(nr);
+
+      if (reads) {
+         enum pipe_format formats[PIPE_MAX_COLOR_BUFS] = {0};
+         for (unsigned i = 0; i < nr; ++i)
+            formats[i] = ctx->framebuffer.cbufs[i].format;
+         struct agx_tilebuffer_layout tib = agx_build_tilebuffer_layout(
+            formats, nr, util_framebuffer_get_num_samples(&ctx->framebuffer),
+            util_framebuffer_get_num_layers(&ctx->framebuffer) > 1);
+         u_foreach_bit(rt, reads) {
+            if (tib.g11_tib[rt])
+               reads &= ~BITFIELD_BIT(rt);
+         }
+      }
 
       static int max_dim = -1;
       if (max_dim < 0)
@@ -5639,11 +5653,9 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
          util_framebuffer_get_num_layers(&batch->key) > 1);
 
       unsigned copied = 0;
-      if (!agx_is_g10p(agx_device(ctx->base.screen))) {
-         u_foreach_bit(rt, reads) {
-            if (tib.g11_tib[rt])
-               copied |= BITFIELD_BIT(rt);
-         }
+      u_foreach_bit(rt, reads) {
+         if (tib.g11_tib[rt])
+            copied |= BITFIELD_BIT(rt);
       }
 
       if (copied && !batch->g11_tib) {

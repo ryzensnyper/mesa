@@ -478,7 +478,7 @@ hk_build_bg_eot(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
    agx_usc_shader_g11_frag(&b, agx_usc_addr(&dev->dev, shader->ptr +
                                                shader->info.main_offset),
                            shader->info.nr_gprs, agx_g11_tib_size_B(&key.tib),
-                           key.tib.tile_size);
+                           key.tib.tile_size, agx_is_g10p(&dev->dev));
 #else
    agx_usc_pack(&b, SHADER, cfg) {
       cfg.code = agx_usc_addr(&dev->dev, shader->ptr);
